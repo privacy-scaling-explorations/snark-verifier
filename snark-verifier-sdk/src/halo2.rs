@@ -37,7 +37,7 @@ use snark_verifier::{
     },
     system::halo2::{compile, Config},
     util::transcript::TranscriptWrite,
-    verifier::plonk::PlonkProof,
+    verifier::{plonk::PlonkProof, SnarkVerifier},
 };
 use std::{
     env::var,
@@ -304,6 +304,74 @@ pub fn gen_snark_shplonk<ConcreteCircuit: CircuitExt<Fr>>(
     path: Option<impl AsRef<Path>>,
 ) -> Snark {
     gen_snark::<ConcreteCircuit, ProverSHPLONK<_>, VerifierSHPLONK<_>>(params, pk, circuit, path)
+}
+
+/// Generates a SNARK with pre-computed accumulator using GWC multi-open scheme. Uses Poseidon for Fiat-Shamir.
+///
+/// This version pre-computes the accumulator and stores it in the SNARK, improving performance 
+/// when the SNARK is later used in aggregation circuits.
+pub fn gen_snark_gwc_with_accumulator<ConcreteCircuit: CircuitExt<Fr>>(
+    params: &ParamsKZG<Bn256>,
+    pk: &ProvingKey<G1Affine>,
+    circuit: ConcreteCircuit,
+    path: Option<impl AsRef<Path>>,
+) -> Snark {
+    let mut snark = gen_snark::<ConcreteCircuit, ProverGWC<_>, VerifierGWC<_>>(params, pk, circuit, path);
+    
+    // Pre-compute and store the accumulator
+    let svk = params.get_g()[0].into();
+    let mut transcript_read = PoseidonTranscript::<NativeLoader, &[u8]>::from_spec(
+        snark.proof(),
+        POSEIDON_SPEC.clone(),
+    );
+    let proof = PlonkSuccinctVerifier::<crate::GWC>::read_proof(
+        &svk,
+        &snark.protocol,
+        &snark.instances,
+        &mut transcript_read,
+    )
+    .unwrap();
+    let accumulators = PlonkSuccinctVerifier::<crate::GWC>::verify(&svk, &snark.protocol, &snark.instances, &proof)
+        .unwrap();
+    
+    if let Some(accumulator) = accumulators.into_iter().next() {
+        snark.accumulator = Some(accumulator);
+    }
+    snark
+}
+
+/// Generates a SNARK with pre-computed accumulator using SHPLONK multi-open scheme. Uses Poseidon for Fiat-Shamir.
+///
+/// This version pre-computes the accumulator and stores it in the SNARK, improving performance 
+/// when the SNARK is later used in aggregation circuits.
+pub fn gen_snark_shplonk_with_accumulator<ConcreteCircuit: CircuitExt<Fr>>(
+    params: &ParamsKZG<Bn256>,
+    pk: &ProvingKey<G1Affine>,
+    circuit: ConcreteCircuit,
+    path: Option<impl AsRef<Path>>,
+) -> Snark {
+    let mut snark = gen_snark::<ConcreteCircuit, ProverSHPLONK<_>, VerifierSHPLONK<_>>(params, pk, circuit, path);
+    
+    // Pre-compute and store the accumulator
+    let svk = params.get_g()[0].into();
+    let mut transcript_read = PoseidonTranscript::<NativeLoader, &[u8]>::from_spec(
+        snark.proof(),
+        POSEIDON_SPEC.clone(),
+    );
+    let proof = PlonkSuccinctVerifier::<crate::SHPLONK>::read_proof(
+        &svk,
+        &snark.protocol,
+        &snark.instances,
+        &mut transcript_read,
+    )
+    .unwrap();
+    let accumulators = PlonkSuccinctVerifier::<crate::SHPLONK>::verify(&svk, &snark.protocol, &snark.instances, &proof)
+        .unwrap();
+    
+    if let Some(accumulator) = accumulators.into_iter().next() {
+        snark.accumulator = Some(accumulator);
+    }
+    snark
 }
 
 /// Tries to deserialize a SNARK from the specified `path` using `bincode`.
