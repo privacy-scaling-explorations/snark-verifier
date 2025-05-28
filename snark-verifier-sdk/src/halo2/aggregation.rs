@@ -103,8 +103,8 @@ where
                 &mut transcript,
             )
             .unwrap();
-            let accumulator =
-                PlonkSuccinctVerifier::<AS>::verify(svk, &protocol, &instances, &proof).unwrap();
+            let accumulators = PlonkSuccinctVerifier::<AS>::verify(svk, &protocol, &instances, &proof)
+                .unwrap();
 
             previous_instances.push(
                 instances
@@ -114,7 +114,7 @@ where
                     .collect(),
             );
 
-            accumulator
+            accumulators
         })
         .collect_vec();
 
@@ -192,27 +192,92 @@ where
     ///
     /// Warning: will fail silently if `snarks` were created using a different multi-open scheme than `AS`
     /// where `AS` can be either [`crate::SHPLONK`] or [`crate::GWC`] (for original PLONK multi-open scheme)
+    ///
+    /// # Performance Optimization
+    /// This function now uses pre-computed accumulators stored in the `Snark` structures when available,
+    /// avoiding redundant re-computation of the same accumulator values. If a snark doesn't have a
+    /// pre-computed accumulator, it will be computed and cached for future use.
     pub fn new(params: &ParamsKZG<Bn256>, snarks: impl IntoIterator<Item = Snark>) -> Self {
+        let svk: Svk = params.get_g()[0].into();
+        let mut snarks = snarks.into_iter().collect_vec();
+
+        // Use pre-computed accumulators if available, otherwise compute them
+        let accumulators = snarks
+            .iter_mut()
+            .flat_map(|snark| {
+                if let Some(accumulator) = &snark.accumulator {
+                    vec![accumulator.clone()]
+                } else {
+                    // Compute accumulator if not pre-stored
+                    let mut transcript_read = PoseidonTranscript::<NativeLoader, &[u8]>::from_spec(
+                        snark.proof(),
+                        POSEIDON_SPEC.clone(),
+                    );
+                    let proof = PlonkSuccinctVerifier::<AS>::read_proof(
+                        &svk,
+                        &snark.protocol,
+                        &snark.instances,
+                        &mut transcript_read,
+                    )
+                    .unwrap();
+                    let accumulators = PlonkSuccinctVerifier::<AS>::verify(&svk, &snark.protocol, &snark.instances, &proof)
+                        .unwrap();
+                    
+                    // Store the first computed accumulator for future use
+                    if let Some(first_accumulator) = accumulators.first() {
+                        snark.accumulator = Some(first_accumulator.clone());
+                    }
+                    accumulators
+                }
+            })
+            .collect_vec();
+
+        let (accumulator, as_proof) = {
+            let mut transcript_write = PoseidonTranscript::<NativeLoader, Vec<u8>>::from_spec(
+                vec![],
+                POSEIDON_SPEC.clone(),
+            );
+            let rng = StdRng::from_entropy();
+            let accumulator = AS::create_proof(
+                &Default::default(),
+                &accumulators,
+                &mut transcript_write,
+                rng,
+            )
+            .unwrap();
+            (accumulator, transcript_write.finalize())
+        };
+
+        let KzgAccumulator { lhs, rhs } = accumulator;
+        let instances = [lhs.x, lhs.y, rhs.x, rhs.y]
+            .map(fe_to_limbs::<_, _, LIMBS, BITS>)
+            .concat();
+
+        Self {
+            svk,
+            snarks: snarks.into_iter().map_into().collect(),
+            instances,
+            as_proof: Value::known(as_proof),
+            _as: PhantomData,
+        }
+    }
+
+    /// Create an AggregationCircuit where all SNARKs are guaranteed to have pre-computed accumulators.
+    /// This provides optimal performance by avoiding any accumulator computation during circuit creation.
+    ///
+    /// # Panics
+    /// Panics if any of the provided snarks does not have a pre-computed accumulator.
+    pub fn new_with_cached_accumulators(params: &ParamsKZG<Bn256>, snarks: impl IntoIterator<Item = Snark>) -> Self {
         let svk: Svk = params.get_g()[0].into();
         let snarks = snarks.into_iter().collect_vec();
 
-        // TODO: the snarks can probably store these accumulators
+        // Extract pre-computed accumulators - all snarks must have them
         let accumulators = snarks
             .iter()
-            .flat_map(|snark| {
-                let mut transcript_read = PoseidonTranscript::<NativeLoader, &[u8]>::from_spec(
-                    snark.proof(),
-                    POSEIDON_SPEC.clone(),
-                );
-                let proof = PlonkSuccinctVerifier::<AS>::read_proof(
-                    &svk,
-                    &snark.protocol,
-                    &snark.instances,
-                    &mut transcript_read,
-                )
-                .unwrap();
-                PlonkSuccinctVerifier::<AS>::verify(&svk, &snark.protocol, &snark.instances, &proof)
-                    .unwrap()
+            .map(|snark| {
+                snark.accumulator.as_ref()
+                    .expect("All snarks must have pre-computed accumulators when using new_with_cached_accumulators")
+                    .clone()
             })
             .collect_vec();
 

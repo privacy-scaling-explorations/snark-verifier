@@ -16,8 +16,8 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 pub use snark_verifier::loader::native::NativeLoader;
 use snark_verifier::{
-    pcs::kzg::{Bdfg21, Gwc19, KzgAs, LimbsEncoding},
-    verifier::{self, plonk::PlonkProtocol},
+    pcs::kzg::{Bdfg21, Gwc19, KzgAs, KzgAccumulator, KzgSuccinctVerifyingKey, LimbsEncoding},
+    verifier::{self, plonk::PlonkProtocol, SnarkVerifier},
 };
 use std::{
     fs::{self, File},
@@ -50,6 +50,11 @@ pub struct Snark {
     pub protocol: PlonkProtocol<G1Affine>,
     pub instances: Vec<Vec<Fr>>,
     pub proof: Vec<u8>,
+    /// Pre-computed accumulator for this SNARK. 
+    /// This avoids recomputing the accumulator every time the SNARK is used in aggregation.
+    /// Note: This field is excluded from serialization as accumulators are runtime optimizations.
+    #[cfg_attr(feature = "derive_serde", serde(skip))]
+    pub accumulator: Option<KzgAccumulator<G1Affine, NativeLoader>>,
 }
 
 impl Snark {
@@ -58,7 +63,55 @@ impl Snark {
             protocol,
             instances,
             proof,
+            accumulator: None,
         }
+    }
+
+    /// Create a new SNARK with a pre-computed accumulator
+    pub fn with_accumulator(
+        protocol: PlonkProtocol<G1Affine>, 
+        instances: Vec<Vec<Fr>>, 
+        proof: Vec<u8>,
+        accumulator: KzgAccumulator<G1Affine, NativeLoader>
+    ) -> Self {
+        Self {
+            protocol,
+            instances,
+            proof,
+            accumulator: Some(accumulator),
+        }
+    }
+
+    /// Get the accumulator, computing it if not already present
+    pub fn get_or_compute_accumulator<AS>(&mut self, svk: &KzgSuccinctVerifyingKey<G1Affine>) -> &KzgAccumulator<G1Affine, NativeLoader>
+    where
+        AS: AccumulationSchemeSDK,
+    {
+        if self.accumulator.is_none() {
+            #[cfg(feature = "loader_halo2")]
+            {
+                let mut transcript_read = crate::halo2::PoseidonTranscript::<NativeLoader, &[u8]>::from_spec(
+                    self.proof(),
+                    crate::halo2::POSEIDON_SPEC.clone(),
+                );
+                let proof = PlonkSuccinctVerifier::<AS>::read_proof(
+                    svk,
+                    &self.protocol,
+                    &self.instances,
+                    &mut transcript_read,
+                )
+                .unwrap();
+                let accumulators = PlonkSuccinctVerifier::<AS>::verify(svk, &self.protocol, &self.instances, &proof)
+                    .unwrap();
+                // Take the first accumulator if available
+                if let Some(accumulator) = accumulators.into_iter().next() {
+                    self.accumulator = Some(accumulator);
+                }
+            }
+            #[cfg(not(feature = "loader_halo2"))]
+            panic!("get_or_compute_accumulator requires loader_halo2 feature");
+        }
+        self.accumulator.as_ref().unwrap()
     }
 
     pub fn proof(&self) -> &[u8] {
@@ -76,6 +129,7 @@ impl From<Snark> for SnarkWitness {
                 .map(|instances| instances.into_iter().map(Value::known).collect_vec())
                 .collect(),
             proof: Value::known(snark.proof),
+            accumulator: snark.accumulator,
         }
     }
 }
@@ -85,6 +139,8 @@ pub struct SnarkWitness {
     protocol: PlonkProtocol<G1Affine>,
     instances: Vec<Vec<Value<Fr>>>,
     proof: Value<Vec<u8>>,
+    /// Pre-computed accumulator for this SNARK witness.
+    accumulator: Option<KzgAccumulator<G1Affine, NativeLoader>>,
 }
 
 impl SnarkWitness {
@@ -97,11 +153,23 @@ impl SnarkWitness {
                 .map(|instances| vec![Value::unknown(); instances.len()])
                 .collect(),
             proof: Value::unknown(),
+            accumulator: None, // Don't copy accumulator to witness-less version
         }
     }
 
     fn proof(&self) -> Value<&[u8]> {
         self.proof.as_ref().map(Vec::as_slice)
+    }
+
+    /// Get the pre-computed accumulator if available
+    pub fn accumulator(&self) -> Option<&KzgAccumulator<G1Affine, NativeLoader>> {
+        self.accumulator.as_ref()
+    }
+
+    /// Create a SnarkWitness with accumulator
+    pub fn with_accumulator(mut self, accumulator: KzgAccumulator<G1Affine, NativeLoader>) -> Self {
+        self.accumulator = Some(accumulator);
+        self
     }
 }
 
